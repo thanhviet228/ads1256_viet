@@ -55,8 +55,15 @@ ADS1256::ADS1256(const int8_t DRDY_pin, const int8_t RESET_pin, const int8_t SYN
 //Initialization - goi ham nay trong setup() de "danh thuc" va cau hinh chip ADS1256
 void ADS1256::InitializeADC()
 {
-  //Chip select LOW
-  CS_LOW();
+  //SUA LOI: truoc day CS bi keo xuong thap suot qua trinh khoi dong. Gio de CS o muc cao cho den khi co giao dich SPI.
+  CS_HIGH();
+
+  //SUA LOI: chan SYNC/PDWN phai o muc CAO truoc khi RESET, neu khong chip dang o che do power-down (PDWN=0) va khong nhan lenh.
+  if(_SYNC_pin != PIN_UNUSED)
+  {
+    digitalWrite(_SYNC_pin, HIGH);
+    delay(100);
+  }
 
   //We do a manual chip reset on the ADS1256 - Datasheet Page 27/ RESET
   //Neu co noi chan RESET, ta chu dong keo xuong thap roi len cao de reset "cung" con chip
@@ -66,13 +73,6 @@ void ADS1256::InitializeADC()
   delay(200);
   digitalWrite(_RESET_pin, HIGH); //RESET is set to high
   delay(1000);
-  }
-
-  //Sync pin is also treated if it is defined
-  //Neu co noi chan SYNC, dua no ve muc cao de chip hoat dong binh thuong (khong o che do power-down)
-  if(_SYNC_pin != PIN_UNUSED)
-  {
-  digitalWrite(_SYNC_pin, HIGH); //RESET is set to high
   }
 
 #ifndef ADS1256_SPI_ALREADY_STARTED //Guard macro to allow external initialization of the SPI
@@ -107,19 +107,55 @@ void ADS1256::InitializeADC()
   delay(200);
 
   _isAcquisitionRunning = false; //Bao chua co qua trinh doc lien tuc nao dang chay
+  _drdyTimeout = false;          //Xoa co timeout (neu co) sinh ra trong luc khoi dong
 }
 
 //Cho den khi chan DRDY xuong muc THAP - nghia la chip da co san ket qua do moi
-void ADS1256::waitForLowDRDY()
+bool ADS1256::waitForLowDRDY()
 {
-    while (digitalRead(_DRDY_pin) == HIGH) {}
+    //SUA LOI: truoc day vong lap nay khong co gioi han thoi gian -> neu DRDY khong noi day hoac chip khong chay thi may bi treo mai.
+    //Gio sau DRDY_TIMEOUT_MS (5 giay) se bo cuoc, bat co _drdyTimeout va tra ve false.
+    uint32_t startMs = millis();
+    while (digitalRead(_DRDY_pin) == HIGH)
+    {
+        if (millis() - startMs > DRDY_TIMEOUT_MS)
+        {
+            _drdyTimeout = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+//Tra ve true neu da tung xay ra timeout cho DRDY ke tu lan goi truoc, va xoa co
+bool ADS1256::getDRDYTimeout()
+{
+    bool t = _drdyTimeout;
+    _drdyTimeout = false;
+    return t;
+}
+
+//Doc lai thanh ghi ADCON de dong bo he so doi ra Volt (dung sau khi nguoi dung ghi thang vao thanh ghi ADCON)
+void ADS1256::syncFromRegisters()
+{
+    _ADCON = readRegister(ADCON_REG);
+    _PGA = _ADCON & 0b00000111;
+    updateConversionParameter();
 }
 
 //Cho den khi chan DRDY len muc CAO
 void ADS1256::waitForHighDRDY()
 {
 #if F_CPU >= 48000000  //Fast MCUs need this protection to wait until DRDY goes high after a conversion
-	while (digitalRead(_DRDY_pin) == LOW) {}
+	uint32_t startMs = millis(); //SUA LOI: them gioi han thoi gian, tranh treo may
+	while (digitalRead(_DRDY_pin) == LOW)
+	{
+		if (millis() - startMs > DRDY_TIMEOUT_MS)
+		{
+			_drdyTimeout = true;
+			return;
+		}
+	}
 #endif
 }
 
@@ -573,7 +609,7 @@ long ADS1256::readRegister(uint8_t registerAddress) //Reading a register
 
   _spi->transfer(0x00); //2nd (empty) command byte
 
-  delayMicroseconds(5); //see t6 in the datasheet
+  delayMicroseconds(7); //SUA LOI: t6 phai >= 6.51 us (truoc day chi cho 5 us) - xem datasheet
 
   uint8_t regValue = _spi->transfer(0xFF); //read out the register value
 
@@ -799,8 +835,9 @@ long ADS1256::cycleDifferential()
 //Tinh lai he so nhan (conversionParameter) dung de doi gia tri so (raw) sang Volt, dua tren VREF va PGA hien tai
 void ADS1256::updateConversionParameter()
 {
-	conversionParameter = ((2.0 * _VREF) / 8388608.0) / (pow(2, _PGA)); //Calculate the "bit to Volts" multiplier
-	//8388608 = 2^{23} - 1, REF: p23, Table 16.
+	uint8_t pgaCode = (_PGA > 6) ? 6 : _PGA; //SUA LOI: ma PGA = 7 cung la x64 (khong phai x128)
+	conversionParameter = ((2.0 * _VREF) / 8388608.0) / (pow(2, pgaCode)); //Calculate the "bit to Volts" multiplier
+	//8388608 = 2^23 (full-scale = +/- 2*VREF/PGA, 0x7FFFFF = 2^23 - 1 la gia tri duong lon nhat), REF: p23, Table 16.
 }
 
 //Cap nhat thanh ghi MUX (doi kenh dau vao) trong luc dang o giua qua trinh doc lien tuc (khong dung rieng le)
@@ -809,6 +846,7 @@ void ADS1256::updateMUX(uint8_t muxValue)
     _spi->transfer(0x50 | MUX_REG); //Write to the MUX register (0x50 is the WREG command)
     _spi->transfer(0x00);
     _spi->transfer(muxValue);       //Write the new MUX value
+    delayMicroseconds(4);           //SUA LOI: t11 >= 24*tCLKIN = 3.125 us giua 2 lenh (truoc day SYNC duoc gui ngay sau WREG)
 }
 
 //Ha chan Chip Select (CS) xuong muc THAP - bao hieu bat dau 1 phien giao tiep voi chip
