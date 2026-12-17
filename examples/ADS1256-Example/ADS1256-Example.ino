@@ -102,7 +102,10 @@ SPIClass hspi(HSPI);
 //ADS1256 A(16, 17, ADS1256::PIN_UNUSED, 15, 2.500, &USE_SPI);        //ESP32 WROOM 32 - OK (HSPI+VSPI)
 //ADS1256 A(7, ADS1256::PIN_UNUSED, 8, 10, 2.500, &USE_SPI);          //Teensy 4.0 - OK
 //ADS1256 A(7, ADS1256::PIN_UNUSED, 6, 5, 2.500, &USE_SPI);           //RP2040 Waveshare Mini - OK - dòng này liên tục gây lỗi, cần xem lại
-ADS1256 A(18, 20, 21, 19, 2.499523, &USE_SPI);                        // SPI bus.  //RP2040 Zero - OK
+//Điện áp tham chiếu thực tế đo được trên mạch (V). Phải khai báo đúng thì kết quả Volt mới chính xác.
+const float VREF = 2.499523;
+//Raspberry Pi Pico (RP2040): DRDY=GP18, RESET=GP20, SYNC/PDWN=GP21, CS=GP19; SPI0: SCK=GP2, MOSI=GP3, MISO=GP4
+ADS1256 A(18, 20, 21, 19, VREF, &USE_SPI);
 //ADS1256 A(15, ADS1256::PIN_UNUSED, 14, 17, 2.500, &USE_SPI);        // SPI bus.  RP2040 Pico W - OK
 //ADS1256 A(PA2, ADS1256::PIN_UNUSED, ADS1256::PIN_UNUSED, PA4, 2.500, &USE_SPI); ///STM32 "blue pill" - SPI1 - OK
 //ADS1256 A(PB10, PB11, ADS1256::PIN_UNUSED, PB12, 2.500, &USE_SPI);  //STM32 "blue pill" - SPI2 - OK
@@ -145,7 +148,7 @@ int drateSelection = 0;  //Số được sử dụng để chọn tốc độ l�
 const char* drateNames[16] = {
   "30000 SPS", "15000 SPS", "7500 SPS", "3750 SPS", "2000 SPS", "1000 SPS",
   "500 SPS", "100 SPS", "60 SPS", "50 SPS", "30 SPS", "25 SPS",
-  "15 SPS", "10 SPS", "5 SPS", "2 SPS"
+  "15 SPS", "10 SPS", "5 SPS", "2,5 SPS"
 };
 
 String registers[11] = {
@@ -191,14 +194,14 @@ void printBinary8(byte value) {
 }
 
 //Đổi 1 giá trị "nibble" (4 bit, 0-15) trong thanh ghi MUX thành tên kênh để người dùng dễ đọc
-//Theo datasheet: 0-7 là AIN0-AIN7, 8 là AINCOM (chân mass nội bộ dùng cho chế độ đơn)
+//Theo datasheet: 0-7 là AIN0-AIN7, 1xxx (8-15) là AINCOM (chân mass nội bộ dùng cho chế độ đơn)
 String muxChannelName(uint8_t nibble) {
-  if (nibble <= 7) {
-    return "AIN" + String(nibble);
-  } else if (nibble == 8) {
+  //SỬA LỖI: datasheet quy định chỉ cần bit 3 = 1 (1xxx) là AINCOM; thư viện dùng 0xF (SING_x) nên
+  //điều kiện cũ "== 8" làm lệnh 'I' báo sai chế độ đơn thành vi sai.
+  if (nibble & 0x08) {
     return "AINCOM";
   } else {
-    return "không xác định";
+    return "AIN" + String(nibble & 0x07);
   }
 }
 
@@ -265,7 +268,7 @@ void printAllRegistersStatus() {
   Serial.println(muxChannelName(pSel));
   Serial.print(F("  Kênh âm  NSEL (bit 3-0): "));
   Serial.println(muxChannelName(nSel));
-  if (nSel == 8) {
+  if (nSel & 0x08) {
     Serial.print(F("  => Đang đo CHẾ ĐỘ ĐƠN (single-ended): "));
     Serial.print(muxChannelName(pSel));
     Serial.println(F(" so với AINCOM (mass)"));
@@ -288,10 +291,11 @@ void printAllRegistersStatus() {
   Serial.print(F("  SDCS - Sensor Detect Current (bit 4-3): "));
   Serial.println(sdcsBits == 0 ? F("TẮT (mặc định)") : F("ĐANG BẬT"));
   Serial.print(F("  PGA - Hệ số khuếch đại (bit 2-0): x"));
-  Serial.println((int)pow(2, pgaBits));
-  Serial.print(F("  => Dải điện áp đầu vào tối đa khoảng +/- "));
-  Serial.print(5.0 / pow(2, pgaBits), 4);
-  Serial.println(F(" V (ước tính với VREF chuẩn = 2.5V)"));
+  uint8_t pgaCode = (pgaBits > 6) ? 6 : pgaBits;  //SỬA LỖI: mã 7 cũng là x64 (không phải x128)
+  Serial.println((int)pow(2, pgaCode));
+  Serial.print(F("  => Dải điện áp vi sai tối đa +/- "));
+  Serial.print(2.0 * VREF / pow(2, pgaCode), 4);
+  Serial.println(F(" V (= 2*VREF/PGA)"));
 
   //---------------- DRATE (0x03) ----------------
   Serial.println();
@@ -345,6 +349,168 @@ void printAllRegistersStatus() {
   Serial.println();
 }
 
+//====================================================================================================
+//PHẦN MỚI: QUẢN LÝ TỐC ĐỘ THEO CHẾ ĐỘ ĐO, KIỂM TRA LẠI THANH GHI SAU KHI CẤU HÌNH, BẢNG HƯỚNG DẪN
+//====================================================================================================
+
+//Tốc độ lấy mẫu danh nghĩa (SPS) ứng với từng phần tử của drateValues[]
+const float drateNominal[16] = { 30000, 15000, 7500, 3750, 2000, 1000, 500, 100, 60, 50, 30, 25, 15, 10, 5, 2.5 };
+
+//Số mẫu của lệnh 'K' (đo nhanh vào RAM). Pico có 264 KB RAM nên 30000 mẫu x 4 byte = 120 KB là an toàn.
+#if defined(ARDUINO_ARCH_RP2040)
+#define BURST_SAMPLES 30000
+#else
+#define BURST_SAMPLES 1000
+#endif
+int32_t burstBuf[BURST_SAMPLES];
+
+//Các chế độ đo và dải chỉ số tốc độ (index trong drateValues[]) cho phép ở mỗi chế độ
+enum MeasMode { MODE_SINGLE = 0, MODE_STREAM, MODE_SCAN, MODE_BURST };
+struct ModeRule {
+  const char* name;
+  int minIdx;
+  int maxIdx;
+};
+const ModeRule modeRules[4] = {
+  { "Đo 1 lần (a)", 0, 15 },                          //mọi tốc độ
+  { "Đo liên tục 1 kênh, in từng mẫu (G)", 5, 15 },   //<= 1000 SPS: in float qua USB từng mẫu không theo kịp tốc độ cao
+  { "Quét nhiều kênh, in từng vòng (C, D)", 5, 15 },  //<= 1000 SPS: như trên, và mỗi lần đổi kênh phải chờ bộ lọc ổn định
+  { "Đo nhanh vào RAM (B, K)", 0, 5 }                 //>= 1000 SPS: để thời gian đo không quá 30 s và đạt tốc độ cao
+};
+
+//Thanh ghi mong đợi (theo phần mềm) và mặt nạ bit được so sánh
+//STATUS: chỉ so bit 3-1 (bit 7-4 là ID, bit 0 là DRDY, bit 2 ACAL vẫn so)
+//ADCON: bit 7 dự trữ. IO: chỉ so 4 bit hướng (bit 7-4), 4 bit thấp phụ thuộc mức chân.
+const byte regMask[11] = { 0x0E, 0xFF, 0x7F, 0xFF, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+byte expectedReg[11];
+byte currentDrate = DRATE_30000SPS;  //giá trị DRATE thực tế đọc lại từ chip lần kiểm tra gần nhất
+
+int drateIndexFromValue(byte v) {
+  for (int i = 0; i < 16; i++) {
+    if (drateValues[i] == v) return i;
+  }
+  return -1;
+}
+
+//In danh sách các tốc độ được phép của 1 chế độ
+void printAllowedRates(MeasMode m) {
+  for (int i = modeRules[m].minIdx; i <= modeRules[m].maxIdx; i++) {
+    Serial.print(F("    F"));
+    Serial.print(i);
+    Serial.print(F(" = "));
+    Serial.println(drateNames[i]);
+  }
+}
+
+//Kiểm tra tốc độ hiện tại có hợp lệ cho chế độ đo m hay không. Nếu không: báo lỗi, KHÔNG đo.
+bool checkDrateForMode(MeasMode m) {
+  int idx = drateIndexFromValue(currentDrate);
+  if (idx >= modeRules[m].minIdx && idx <= modeRules[m].maxIdx) return true;
+  Serial.print(F("Lỗi: chế độ \""));
+  Serial.print(modeRules[m].name);
+  Serial.print(F("\" không dùng được với tốc độ hiện tại ("));
+  Serial.print(idx >= 0 ? drateNames[idx] : "không rõ");
+  Serial.println(F(")."));
+  Serial.println(F("  Hãy đặt lại tốc độ bằng lệnh F<k> với một trong các giá trị sau:"));
+  printAllowedRates(m);
+  return false;
+}
+
+//Đọc lại 11 thanh ghi, so với giá trị mong đợi, in bảng kết quả.
+//writtenReg: số thanh ghi vừa được người dùng ghi (để so cả OFC/FSC), -1 nếu không có.
+//Trả về true nếu mọi thanh ghi cần so đều khớp.
+bool verifyRegisters(int writtenReg) {
+  byte actual[11];
+  for (int i = 0; i <= 10; i++) {
+    actual[i] = (byte)A.readRegister(i);
+  }
+  bool allOk = true;
+  Serial.println(F("--- Đọc lại thanh ghi ADS1256 để kiểm tra ---"));
+  Serial.println(F("Thanh ghi | Mong đợi | Đọc được | Kết quả"));
+  for (int i = 0; i <= 10; i++) {
+    bool compare = (i <= 4) || (i == writtenReg);  //OFC/FSC tự thay đổi sau hiệu chuẩn nên chỉ so khi người dùng vừa ghi
+    bool ok = (((actual[i] ^ expectedReg[i]) & regMask[i]) == 0);
+    Serial.print(registers[i]);
+    for (unsigned int p = registers[i].length(); p < 9; p++) Serial.print(' ');
+    Serial.print(F("| 0x"));
+    if (expectedReg[i] < 0x10) Serial.print('0');
+    Serial.print(expectedReg[i], HEX);
+    Serial.print(F("     | 0x"));
+    if (actual[i] < 0x10) Serial.print('0');
+    Serial.print(actual[i], HEX);
+    Serial.print(F("     | "));
+    if (!compare) {
+      Serial.println(F("(thông tin, tự cập nhật sau hiệu chuẩn)"));
+      expectedReg[i] = actual[i];
+    } else if (ok) {
+      Serial.println(F("OK"));
+    } else {
+      Serial.println(F("SAI!"));
+      allOk = false;
+    }
+  }
+  currentDrate = actual[3];
+  if (allOk) {
+    Serial.println(F(">>> ADS1256 đang ở đúng trạng thái đã cài đặt."));
+  } else {
+    Serial.println(F(">>> CẢNH BÁO: có thanh ghi KHÔNG khớp giá trị mong đợi! Kiểm tra dây SPI/nguồn/clock hoặc gửi lại lệnh."));
+  }
+  Serial.println();
+  return allOk;
+}
+
+//In tốc độ mà từng chế độ đo chấp nhận cho 1 chỉ số tốc độ
+void printRateUsage(int idx) {
+  Serial.print(F("  Tốc độ "));
+  Serial.print(drateNames[idx]);
+  Serial.print(F(" dùng được cho: "));
+  bool any = false;
+  for (int m = 0; m < 4; m++) {
+    if (idx >= modeRules[m].minIdx && idx <= modeRules[m].maxIdx) {
+      Serial.print(any ? F("; ") : F(""));
+      Serial.print(modeRules[m].name);
+      any = true;
+    }
+  }
+  Serial.println();
+}
+
+void printHelp() {
+  Serial.println();
+  Serial.println(F("================ DANH SÁCH LỆNH (gõ lệnh rồi Enter) ================"));
+  Serial.println(F(" ?  hoặc h : in lại bảng này"));
+  Serial.println(F(" T         : kiểm tra kết nối serial"));
+  Serial.println(F(" I         : đọc và giải thích TẤT CẢ thanh ghi"));
+  Serial.println(F("--- CẤU HÌNH (sau mỗi lệnh chương trình tự đọc lại thanh ghi để kiểm tra) ---"));
+  Serial.println(F(" Ms<k>     : chọn kênh đơn AINk-AINCOM, k = 0..7        (vd: Ms3)"));
+  Serial.println(F(" Md<k>     : chọn kênh vi sai, k = 0..3 (0=AIN0-1, 1=AIN2-3, 2=AIN4-5, 3=AIN6-7)"));
+  Serial.println(F(" P<k>      : PGA, k = 0..6 -> x1, x2, x4, x8, x16, x32, x64 (vd: P0)"));
+  Serial.println(F(" F<k>      : tốc độ lấy mẫu, k = 0..15 (vd: F0 = 30000 SPS), xem bảng dưới"));
+  Serial.println(F(" R<n>      : đọc thanh ghi n = 0..10 (0=STATUS 1=MUX 2=ADCON 3=DRATE 4=IO 5-7=OFC 8-10=FSC)"));
+  Serial.println(F(" W<n> <v>  : ghi giá trị v (0..255, thập phân) vào thanh ghi n, vd: W1 35"));
+  Serial.println(F(" L         : tự hiệu chuẩn (SELFCAL)"));
+  Serial.println(F("--- ĐO (không kiểm tra thanh ghi; chỉ kiểm tra tốc độ hiện tại có phù hợp chế độ đo) ---"));
+  Serial.println(F(" a         : đo 1 lần trên kênh đã chọn                     [mọi tốc độ]"));
+  Serial.println(F(" G         : đo liên tục 1 kênh, in từng mẫu; gõ 's' để dừng [F5..F15, tức <= 1000 SPS]"));
+  Serial.println(F(" C         : quét 8 kênh đơn AIN0..7, in mỗi vòng 1 dòng; 's' dừng [F5..F15]"));
+  Serial.println(F(" D         : quét 4 kênh vi sai, in mỗi vòng 1 dòng; 's' dừng   [F5..F15]"));
+  Serial.println(F(" B         : thử tốc độ: đọc 30000 mẫu, không in, báo SPS thực [F0..F5, tức >= 1000 SPS]"));
+  Serial.print(F(" K         : đo nhanh "));
+  Serial.print(BURST_SAMPLES);
+  Serial.println(F(" mẫu vào RAM rồi in ra (cách đo 30 kSPS) [F0..F5]"));
+  Serial.println(F(" s         : dừng đo liên tục"));
+  Serial.println(F("--- BẢNG TỐC ĐỘ (lệnh F<k>) ---"));
+  for (int i = 0; i < 16; i++) {
+    Serial.print(F(" F"));
+    Serial.print(i);
+    Serial.print(F(" = "));
+    Serial.println(drateNames[i]);
+  }
+  Serial.println(F("Lưu ý: 30 kSPS chỉ đạt khi đo 1 kênh (lệnh B hoặc K). Điện áp đầu vào mỗi chân phải nằm trong 0..3 V khi BUFEN bật."));
+  Serial.println(F("====================================================================="));
+  Serial.println();
+}
+
 void setup() {
   Serial.begin(115200);  //Giá trị này không quan trọng nếu bạn dùng vi điều khiển có USB gốc (native USB)
 
@@ -355,156 +521,195 @@ void setup() {
   Serial.println("ADS1256 - Custom Library Demo File by Curious Scientist - 2025-05-28");
 
 #if defined(ARDUINO_ARCH_RP2040)  //Nếu dùng RP2040, cần khai báo các chân SPI
-  SPI.setSCK(SPI_SCK);
-  SPI.setTX(SPI_MOSI);
-  SPI.setRX(SPI_MISO);
+  //SỬA LỖI: trước đây luôn gọi SPI.xxx, sai nếu bật USE_SPI1. Dùng USE_SPI để đúng với bus được chọn.
+  USE_SPI.setSCK(SPI_SCK);
+  USE_SPI.setTX(SPI_MOSI);
+  USE_SPI.setRX(SPI_MISO);
 #endif
 
 #if defined(USE_HSPI)      //Nếu dùng ESP32, cần khởi động SPI với chân MISO không phải chân "strapping"
   hspi.begin(14, 25, 13);  //SCK, MISO (an toàn), MOSI
 #endif
 
-  A.InitializeADC();  //Xem tài liệu để biết chi tiết đầy đủ
-  //Thiết lập CS, RESET, SYNC và SPI
-  //Gán các giá trị mặc định cho: STATUS, MUX, ADCON, DRATE
-  //Thực hiện lệnh SYSCAL
+  A.InitializeADC();  //Reset, STATUS=0x36 (BUFEN+ACAL), MUX=AIN0-AIN1, ADCON=0, DRATE=100SPS, SELFCAL
 
-  //Dưới đây là ví dụ minh họa cách thay đổi các giá trị thông qua các hàm có sẵn của thư viện
-  //Đặt giá trị PGA
-  A.setPGA(PGA_1);  //0b00000000 - DEC: 0
-  //--------------------------------------------
+  //Cấu hình mặc định cho dự án: PGA x1, kênh vi sai AIN6-AIN7, 30000 SPS
+  A.setPGA(PGA_1);
+  A.setMUX(DIFF_6_7);
+  A.setDRATE(DRATE_30000SPS);
+  if (A.getDRDYTimeout()) {
+    Serial.println(F("LỖI: chân DRDY không xuống thấp sau 5 giây. Kiểm tra dây DRDY (GP18), nguồn và thạch anh của ADS1256!"));
+  }
 
-  //Đặt kênh đầu vào
-  A.setMUX(DIFF_6_7);  //0b01100111 - DEC: 103
-  //--------------------------------------------
+  //Giá trị mong đợi sau khi khởi tạo
+  expectedReg[0] = 0x36;
+  expectedReg[1] = DIFF_6_7;
+  expectedReg[2] = PGA_1;
+  expectedReg[3] = DRATE_30000SPS;
+  expectedReg[4] = 0xE0;  //mặc định: D3-D1 input, D0 output
+  for (int i = 5; i <= 10; i++) expectedReg[i] = 0;
+  verifyRegisters(-1);
 
-  //Đặt DRATE
-  A.setDRATE(DRATE_5SPS);  //0b00010011 - DEC: 19
-  //--------------------------------------------
+  printHelp();
+}
 
-  //Đọc lại 3 giá trị trên để kiểm tra việc ghi có thành công hay không
-  Serial.print("PGA: ");
-  Serial.println(A.getPGA());
-  delay(100);
-  //--
-  Serial.print("MUX: ");
-  Serial.println(A.readRegister(MUX_REG));
-  delay(100);
-  //--
-  Serial.print("DRATE: ");
-  Serial.println(A.readRegister(DRATE_REG));
-  delay(100);
-
-  //Tạm dừng hiển thị trong 3 giây
-  delay(3000);
+//Đọc 1 số nguyên sau lệnh. Trả về false (và đã báo lỗi) nếu hết thời gian chờ.
+bool readInt(int& value) {
+  if (!waitForSerialInput()) return false;
+  value = Serial.parseInt();
+  return true;
 }
 
 void loop() {
-  /* Here I implemented some typical functions that can be useful for using the ADS1256
-      Changing the registers by the built-in functions or by directly writing the registers
-      Reading the registers to check the value of it
-      Read a single conversion
-      Read a single channel continuously
-      Read multiple channels continuously
-      Stop the conversion
-      ...etc.
-      All the above things are done through the serial port, the use only has to send certain commands
-  */
-
-  // ------ GIẢI THÍCH: ------
-  // Cứ mỗi vòng lặp, chương trình kiểm tra xem có ký tự nào được gõ vào Serial
-  // Monitor hay không. Nếu có, nó đọc ký tự đó và đưa vào khối switch-case bên
-  // dưới để quyết định phải làm gì (đo 1 lần, đo liên tục, đổi kênh...).
-
   if (Serial.available() > 0) {
     char commandCharacter = Serial.read();  //ta dùng các ký tự (chữ cái) để điều khiển khối switch-case
 
     switch (commandCharacter)  //dựa vào ký tự lệnh, ta quyết định phải làm gì
     {
+      case '?':
+      case 'h':
+        printHelp();
+        break;
+      //--------------------------------------------------------------------------------------------------------
       case 's':  //SDATAC - Dừng đọc dữ liệu liên tục
         A.stopConversion();
         break;
       //--------------------------------------------------------------------------------------------------------
       case 'L':  //Thực hiện tự hiệu chuẩn (self calibration)
         A.sendDirectCommand(SELFCAL);
+        delay(20);  //chờ DRDY lên cao (bắt đầu hiệu chuẩn); readRegister sẽ chờ DRDY xuống thấp = hiệu chuẩn xong
+        Serial.println(F("Đã gửi SELFCAL, đang chờ hiệu chuẩn xong..."));
+        verifyRegisters(-1);
+        if (A.getDRDYTimeout()) Serial.println(F("Lỗi: DRDY không xuống thấp sau khi hiệu chuẩn."));
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'G':                       //Đọc liên tục 1 đầu vào
+      case 'G':  //Đọc liên tục 1 đầu vào
+        if (!checkDrateForMode(MODE_STREAM)) break;
         while (Serial.read() != 's')  //Phép chuyển đổi bị dừng bởi 1 ký tự nhận được từ cổng serial
         {
           Serial.println(A.convertToVoltage(A.readSingleContinuous()), 8);
-          //Kết quả chuyển đổi được in ra dưới dạng Volt với 6 chữ số thập phân
-          //Lưu ý: Một số phần mềm terminal serial không theo kịp luồng dữ liệu tốc độ cao!
+          if (A.getDRDYTimeout()) {
+            Serial.println(F("Lỗi: DRDY không xuống thấp - dừng đo."));
+            break;
+          }
         }
         A.stopConversion();
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'C':                       //Quét lần lượt các đầu vào đơn (A0+GND, A1+GND ... A7+GND)
-        while (Serial.read() != 's')  //Phép chuyển đổi bị dừng bởi 1 ký tự nhận được từ cổng serial
-        {
-          float channels[8];  //Bộ đệm lưu 8 kết quả chuyển đổi (8 kênh đơn - single-ended)
+      case 'C':  //Quét lần lượt các đầu vào đơn (A0+GND, A1+GND ... A7+GND)
+        if (!checkDrateForMode(MODE_SCAN)) break;
+        while (Serial.read() != 's') {
+          float channels[8];
           for (int j = 0; j < 8; j++) {
-            channels[j] = A.convertToVoltage(A.cycleSingle());  //lưu các kết quả đơn đã chuyển đổi vào bộ đệm
+            channels[j] = A.convertToVoltage(A.cycleSingle());
           }
           for (int i = 0; i < 8; i++) {
-            Serial.print(channels[i], 8);  //in các kết quả đơn đã chuyển đổi với 4 chữ số
-
-            if (i < 7)  //Chỉ in tab giữa 7 kết quả đầu tiên
-            {
-              Serial.print("\t");  //ký tự tab phân cách 8 kết quả hiển thị trên cùng 1 dòng
-            }
+            Serial.print(channels[i], 8);
+            if (i < 7) Serial.print("\t");
           }
-          Serial.println();  //In xuống dòng - để 8 kết quả tiếp theo nằm ở dòng mới
+          Serial.println();
+          if (A.getDRDYTimeout()) {
+            Serial.println(F("Lỗi: DRDY không xuống thấp - dừng đo."));
+            break;
+          }
         }
         A.stopConversion();
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'D':                       //Quét lần lượt các đầu vào vi sai (A0+A1, A2+A3, A4+A5, A6+A7)
-        while (Serial.read() != 's')  //Phép chuyển đổi bị dừng bởi 1 ký tự nhận được từ cổng serial
-        {
-          float channels[4];  //Bộ đệm lưu 4 kết quả chuyển đổi (4 kênh vi sai - differential)
+      case 'D':  //Quét lần lượt các đầu vào vi sai (A0+A1, A2+A3, A4+A5, A6+A7)
+        if (!checkDrateForMode(MODE_SCAN)) break;
+        while (Serial.read() != 's') {
+          float channels[4];
           for (int j = 0; j < 4; j++) {
-            channels[j] = A.convertToVoltage(A.cycleDifferential());  //lưu các kết quả vi sai đã chuyển đổi vào bộ đệm
+            channels[j] = A.convertToVoltage(A.cycleDifferential());
           }
-
-          //Sau khi 4 kết quả đã nằm trong bộ đệm, nội dung được in ra terminal serial
           for (int i = 0; i < 4; i++) {
-            Serial.print(channels[i], 8);  //in các kết quả vi sai đã chuyển đổi từ bộ đệm
-
-            if (i < 3)  //Chỉ in tab giữa 3 kết quả đầu tiên
-            {
-              Serial.print("\t");  //ký tự tab phân cách 4 kết quả hiển thị trên cùng 1 dòng
-            }
+            Serial.print(channels[i], 8);
+            if (i < 3) Serial.print("\t");
           }
-          Serial.println();  //In xuống dòng - để 4 kết quả tiếp theo nằm ở dòng mới
+          Serial.println();
+          if (A.getDRDYTimeout()) {
+            Serial.println(F("Lỗi: DRDY không xuống thấp - dừng đo."));
+            break;
+          }
         }
         A.stopConversion();
         break;
       //--------------------------------------------------------------------------------------------------------
       case 'B':  //Kiểm tra tốc độ
         {
-          //Các biến để lưu và đo thời gian trôi qua, và xác định số lượng phép chuyển đổi
-          long numberOfSamples = 30000;  //Số lượng phép chuyển đổi
-          long finishTime = 0;
-          long startTime = micros();
+          if (!checkDrateForMode(MODE_BURST)) break;
+          const long numberOfSamples = 30000;
+          unsigned long startTime = micros();
 
           for (long i = 0; i < numberOfSamples; i++) {
-            A.readSingleContinuous();
-            //Lưu ý: ở đây ta chỉ thực hiện phép đọc, không in kết quả ra
+            A.readSingleContinuous();  //ở đây ta chỉ thực hiện phép đọc, không in kết quả ra
           }
 
-          finishTime = micros() - startTime;  //Tính thời gian đã trôi qua
-
+          unsigned long finishTime = micros() - startTime;
           A.stopConversion();
 
-          //In kết quả
+          if (A.getDRDYTimeout()) {
+            Serial.println(F("Lỗi: DRDY không xuống thấp - kết quả không đáng tin."));
+            break;
+          }
+          float measured = numberOfSamples * (1000000.0 / finishTime);
+          float nominal = drateNominal[drateIndexFromValue(currentDrate)];
           Serial.print("Total conversion time for 30k samples: ");
           Serial.print(finishTime);
           Serial.println(" us");
-
           Serial.print("Sampling rate: ");
-          Serial.print(numberOfSamples * (1000000.0 / finishTime), 3);
-          Serial.println(" SPS");
+          Serial.print(measured, 3);
+          Serial.print(" SPS (danh nghĩa ");
+          Serial.print(nominal, 1);
+          Serial.println(" SPS)");
+          Serial.println(measured >= 0.98 * nominal ? F("=> ĐẠT: đọc kịp tốc độ của ADS1256.") : F("=> KHÔNG ĐẠT: đọc chậm hơn tốc độ ADS1256, có thể thiếu mẫu."));
+        }
+        break;
+      //--------------------------------------------------------------------------------------------------------
+      case 'K':  //Đo nhanh vào RAM rồi in ra
+        {
+          if (!checkDrateForMode(MODE_BURST)) break;
+          unsigned long startTime = micros();
+          for (long i = 0; i < BURST_SAMPLES; i++) {
+            burstBuf[i] = A.readSingleContinuous();
+          }
+          unsigned long finishTime = micros() - startTime;
+          A.stopConversion();
+          if (A.getDRDYTimeout()) {
+            Serial.println(F("Lỗi: DRDY không xuống thấp - bỏ kết quả."));
+            break;
+          }
+          float measured = BURST_SAMPLES * (1000000.0 / finishTime);
+          float nominal = drateNominal[drateIndexFromValue(currentDrate)];
+          double sum = 0;
+          int32_t vmin = burstBuf[0], vmax = burstBuf[0];
+          for (long i = 0; i < BURST_SAMPLES; i++) {
+            sum += burstBuf[i];
+            if (burstBuf[i] < vmin) vmin = burstBuf[i];
+            if (burstBuf[i] > vmax) vmax = burstBuf[i];
+          }
+          Serial.print(F("Số mẫu: "));
+          Serial.print(BURST_SAMPLES);
+          Serial.print(F(", thời gian: "));
+          Serial.print(finishTime);
+          Serial.print(F(" us, tốc độ thực: "));
+          Serial.print(measured, 1);
+          Serial.print(F(" SPS (danh nghĩa "));
+          Serial.print(nominal, 1);
+          Serial.println(F(" SPS)"));
+          Serial.println(measured >= 0.98 * nominal ? F("=> ĐẠT") : F("=> KHÔNG ĐẠT (đọc chậm hơn ADS1256, có thể thiếu mẫu)"));
+          Serial.print(F("Trung bình [V]: "));
+          Serial.print(A.convertToVoltage((int32_t)(sum / BURST_SAMPLES)), 8);
+          Serial.print(F("  Min: "));
+          Serial.print(A.convertToVoltage(vmin), 8);
+          Serial.print(F("  Max: "));
+          Serial.println(A.convertToVoltage(vmax), 8);
+          Serial.println(F("--- Dữ liệu (V), mỗi dòng 1 mẫu ---"));
+          for (long i = 0; i < BURST_SAMPLES; i++) {
+            Serial.println(A.convertToVoltage(burstBuf[i]), 8);
+          }
+          Serial.println(F("--- Hết dữ liệu ---"));
         }
         break;
       //--------------------------------------------------------------------------------------------------------
@@ -512,103 +717,85 @@ void loop() {
         Serial.println("The serial connection is OK!");
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'I':  //Inspect - Kiem tra va in trang thai toan bo cac thanh ghi, kem giai thich y nghia
+      case 'I':  //Inspect - in trạng thái toàn bộ các thanh ghi, kèm giải thích ý nghĩa
         printAllRegistersStatus();
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'a':  //Kiểm tra 1 phép chuyển đổi đơn lẻ - Chỉ trả về 1 kết quả duy nhất
-
-        rawConversion = A.readSingle();                    //Đọc giá trị thô từ đầu vào đã chọn trước đó, gán vào 1 biến
-        voltageValue = A.convertToVoltage(rawConversion);  //Chuyển đổi giá trị trên thành số thực (floating point)
-
-        //In kết quả
-        Serial.print("Single-ended conversion result: ");
-        Serial.println(voltageValue, 8);  //In số thực với 8 chữ số.
+      case 'a':  //1 phép chuyển đổi đơn lẻ
+        rawConversion = A.readSingle();
+        if (A.getDRDYTimeout()) {
+          Serial.println(F("Lỗi: DRDY không xuống thấp - không đọc được."));
+          break;
+        }
+        voltageValue = A.convertToVoltage(rawConversion);
+        Serial.print("Single conversion result: ");
+        Serial.println(voltageValue, 8);
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'M':  //set MUX - Chọn kênh đầu vào. Cú pháp: "Ms<số>" (đơn) hoặc "Md<số>" (vi sai)
+      case 'M':  //set MUX - Cú pháp: "Ms<số>" (đơn) hoặc "Md<số>" (vi sai)
         {
-          //SỬA LỖI (#2): dùng waitForSerialInput() thay vì while(!Serial.available());
-          //để tránh treo máy nếu không có dữ liệu tiếp theo được gửi đến.
           if (!waitForSerialInput()) break;
-          inputMode = Serial.read();  //Đọc chế độ đầu vào
+          inputMode = Serial.read();
+          int muxValue;
 
-          if (inputMode == 's')  //single-ended
-          {
-            if (!waitForSerialInput()) break;
-            inputChannel = Serial.parseInt();
-            //SỬA LỖI (#1): kiểm tra inputChannel có nằm trong khoảng hợp lệ (0-7) hay không
-            //trước khi dùng nó để truy cập mảng singleEndedChannels[]. Trước đây, một giá trị
-            //ngoài khoảng (vd 99) sẽ đọc/ghi ngoài vùng nhớ của mảng, gây lỗi không lường trước.
+          if (inputMode == 's') {
+            if (!readInt(inputChannel)) break;
             if (inputChannel < 0 || inputChannel > 7) {
               Serial.println("Lỗi: Số kênh (single-ended) không hợp lệ. Chỉ chấp nhận 0-7.");
               break;
             }
-            A.setMUX(singleEndedChannels[inputChannel]);
-            //Example: "Ms1" selects the SING_1 as input channel
-          }
-
-          if (inputMode == 'd')  //differential
-          {
-            if (!waitForSerialInput()) break;
-            inputChannel = Serial.parseInt();
-            //SỬA LỖI (#1): kiểm tra inputChannel có nằm trong khoảng hợp lệ (0-3) hay không
+            muxValue = singleEndedChannels[inputChannel];
+          } else if (inputMode == 'd') {
+            if (!readInt(inputChannel)) break;
             if (inputChannel < 0 || inputChannel > 3) {
               Serial.println("Lỗi: Số kênh (differential) không hợp lệ. Chỉ chấp nhận 0-3.");
               break;
             }
-            A.setMUX(differentialChannels[inputChannel]);
-            //Example: "Md0" selects the DIFF_0_1 as input channel
+            muxValue = differentialChannels[inputChannel];
+          } else {
+            Serial.println("Lỗi: sau M phải là 's' (đơn) hoặc 'd' (vi sai), vd: Ms3 hoặc Md1.");
+            break;
           }
+          A.setMUX(muxValue);
+          expectedReg[1] = muxValue;
+          verifyRegisters(-1);
         }
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'P':  //Set PGA - Đặt hệ số khuếch đại. Cú pháp: "P<số>" (0-6)
+      case 'P':  //Set PGA - Cú pháp: "P<số>" (0-6)
         {
-          if (!waitForSerialInput()) break;
-          pgaSelection = Serial.parseInt();
-          //SỬA LỖI (#1): kiểm tra pgaSelection có nằm trong khoảng hợp lệ (0-6) hay không
-          //trước khi truy cập mảng pgaValues[] (mảng có 7 phần tử, chỉ số 0-6).
+          if (!readInt(pgaSelection)) break;
           if (pgaSelection < 0 || pgaSelection > 6) {
             Serial.println("Lỗi: Giá trị PGA không hợp lệ. Chỉ chấp nhận 0-6.");
             break;
           }
           A.setPGA(pgaValues[pgaSelection]);
-          //Example: P4 will select the PGA = 16
-          Serial.print("PGA value: ");
-          Serial.println(A.getPGA());  //Đọc giá trị PGA từ thanh ghi rồi in ra
+          expectedReg[2] = (expectedReg[2] & 0xF8) | pgaValues[pgaSelection];
+          Serial.print("PGA = x");
+          Serial.println((int)pow(2, pgaSelection));
+          verifyRegisters(-1);
         }
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'F':  //Set sampling frequency - Đặt tốc độ lấy mẫu. Cú pháp: "F<số>" (0-15)
+      case 'F':  //Set sampling frequency - Cú pháp: "F<số>" (0-15)
         {
-          if (!waitForSerialInput()) break;
-          drateSelection = Serial.parseInt();  //Phân tích số (số mục trong mảng)
-          //SỬA LỖI (#1): kiểm tra drateSelection có nằm trong khoảng hợp lệ (0-15) hay không
-          //trước khi truy cập mảng drateValues[] (mảng có 16 phần tử, chỉ số 0-15).
+          if (!readInt(drateSelection)) break;
           if (drateSelection < 0 || drateSelection > 15) {
             Serial.println("Lỗi: Giá trị tốc độ lấy mẫu không hợp lệ. Chỉ chấp nhận 0-15.");
             break;
           }
-          delay(100);
-          Serial.print("DRATE is selected as: ");
-          Serial.println(drateValues[drateSelection]);  //In giá trị lấy từ mảng
-          delay(100);
-          A.setDRATE(drateValues[drateSelection]);  //Truyền giá trị vào thanh ghi trên ADS1256
-          delay(100);
-          Serial.print("DRATE is set to ");
-          Serial.println(A.readRegister(DRATE_REG));  //Đọc lại thanh ghi để kiểm tra giá trị đã được cập nhật đúng chưa
-          //Example: F3 will make the DRATE = 3750 SPS
+          A.setDRATE(drateValues[drateSelection]);
+          expectedReg[3] = drateValues[drateSelection];
+          Serial.print("Tốc độ lấy mẫu = ");
+          Serial.println(drateNames[drateSelection]);
+          verifyRegisters(-1);
+          printRateUsage(drateSelection);
         }
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'R':  //read register - Đọc 1 thanh ghi. Cú pháp: "R<số>" (0-10)
+      case 'R':  //read register - Cú pháp: "R<số>" (0-10)
         {
-          if (!waitForSerialInput()) break;
-          registerToRead = Serial.parseInt();  //Phần này đọc số hiệu thanh ghi từ cổng serial
-          //SỬA LỖI (#1): kiểm tra registerToRead có nằm trong khoảng hợp lệ (0-10) hay không
-          //trước khi truy cập mảng registers[] (mảng có 11 phần tử kiểu String, chỉ số 0-10).
-          //Nếu không kiểm tra, một giá trị ngoài khoảng (vd "R99") có thể đọc ngoài vùng nhớ.
+          if (!readInt(registerToRead)) break;
           if (registerToRead < 0 || registerToRead > 10) {
             Serial.println("Lỗi: Số thanh ghi không hợp lệ. Chỉ chấp nhận 0-10.");
             break;
@@ -617,32 +804,36 @@ void loop() {
           Serial.print(registers[registerToRead]);
           Serial.print(" register is: ");
           Serial.println(A.readRegister(registerToRead));
-          //Example: "R2" will read the register at address 2 which is the ADCON register
-          //Note: The value is printed as a decimal number
         }
         break;
       //--------------------------------------------------------------------------------------------------------
-      case 'W':  //Write register - Ghi 1 giá trị vào 1 thanh ghi. Cú pháp: "W<số_thanh_ghi> <giá_trị>"
+      case 'W':  //Write register - Cú pháp: "W<số_thanh_ghi> <giá_trị>"
         {
-          if (!waitForSerialInput()) break;
-          registerToWrite = Serial.parseInt();  //Phần này đọc số hiệu thanh ghi từ cổng serial
-          //SỬA LỖI (#1): kiểm tra registerToWrite có nằm trong khoảng hợp lệ (0-10) hay không
+          if (!readInt(registerToWrite)) break;
           if (registerToWrite < 0 || registerToWrite > 10) {
             Serial.println("Lỗi: Số thanh ghi không hợp lệ. Chỉ chấp nhận 0-10.");
             break;
           }
-          if (!waitForSerialInput()) break;
-          registerValueToWrite = Serial.parseInt();  //Phần này đọc giá trị cần ghi vào thanh ghi từ cổng serial
-          //SỬA LỖI (#1): kiểm tra registerValueToWrite có nằm trong khoảng 1 byte (0-255) hay không,
-          //vì thanh ghi của ADS1256 chỉ rộng 8-bit.
+          if (!readInt(registerValueToWrite)) break;
           if (registerValueToWrite < 0 || registerValueToWrite > 255) {
             Serial.println("Lỗi: Giá trị ghi không hợp lệ. Chỉ chấp nhận 0-255.");
             break;
           }
+          //Khống chế các giá trị sẽ làm thư viện/chương trình hoạt động sai
+          if (registerToWrite == 0 && (registerValueToWrite & 0x08)) {
+            Serial.println("Lỗi: không cho phép đặt STATUS bit 3 (ORDER) = 1, thư viện chỉ hỗ trợ MSB trước.");
+            break;
+          }
+          if (registerToWrite == 3 && drateIndexFromValue(registerValueToWrite) < 0) {
+            Serial.println("Lỗi: giá trị DRATE không nằm trong bảng tốc độ chuẩn. Hãy dùng lệnh F<k>.");
+            break;
+          }
 
           A.writeRegister(registerToWrite, registerValueToWrite);
-          //Example: "W1 35" will write 35 ("00100011") on register 1 which is the MUX register.
-          //This will make the input as DIFF_2_3 (A2(+) & A1(-))
+          expectedReg[registerToWrite] = registerValueToWrite;
+          if (registerToWrite == 2) A.syncFromRegisters();  //cập nhật hệ số đổi ra Volt theo PGA mới
+          verifyRegisters(registerToWrite);
+          if (registerToWrite == 3) printRateUsage(drateIndexFromValue(currentDrate));
         }
         break;
         //--------------------------------------------------------------------------------------------------------

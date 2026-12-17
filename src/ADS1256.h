@@ -49,7 +49,7 @@
 #define PGA_4 0b00000010  //± 1.25 V
 #define PGA_8 0b00000011  //± 625 mV
 #define PGA_16 0b00000100 //± 312.5 mV
-#define PGA_32 0b00000101 //+ 156.25 mV
+#define PGA_32 0b00000101 //± 156.25 mV
 #define PGA_64 0b00000110 //± 78.125 mV
 
 //Datarate						  //DEC
@@ -70,7 +70,7 @@
 #define DRATE_15SPS 0b00110011    //51
 #define DRATE_10SPS 0b00100011    //35
 #define DRATE_5SPS 0b00010011     //19
-#define DRATE_2SPS 0b00000011     //3
+#define DRATE_2SPS 0b00000011     //3 (thuc te la 2.5 SPS theo datasheet)
 
 //Status register
 //Cac tuy chon cau hinh chung cua ADS1256
@@ -180,11 +180,17 @@ static constexpr int8_t PIN_UNUSED = -1; //Dung gia tri nay khi 1 chan (RESET/SY
 	//Dung qua trinh doc lien tuc (SDATAC) de dua chip ve trang thai nghi
 	void stopConversion();
 
+	//Tra ve true neu tung xay ra timeout khi cho chan DRDY (xoa co sau khi doc)
+	bool getDRDYTimeout();
+
+	//Doc lai ADCON de cap nhat he so doi ra Volt (dung sau khi ghi truc tiep thanh ghi ADCON)
+	void syncFromRegisters();
+
 private:
 
 SPIClass* _spi; //Con tro toi doi tuong SPI dang su dung (SPI, SPI1, hspi...)
 
-void waitForLowDRDY(); // Cho den khi chan DRDY xuong muc thap (bao hieu du lieu san sang)
+bool waitForLowDRDY(); // Cho den khi chan DRDY xuong muc thap (bao hieu du lieu san sang)
 void waitForHighDRDY(); // Cho den khi chan DRDY len muc cao
 void updateMUX(uint8_t muxValue); //Cap nhat thanh ghi MUX (kenh dau vao) trong luc dang doc lien tuc
 inline void CS_LOW(); //Ha chan Chip Select xuong thap (bat dau giao tiep voi chip)
@@ -213,6 +219,8 @@ byte _ByteOrder; //Thu tu byte
 
 byte _outputBuffer[3]; //Bo dem 3 byte (24-bit) chua ket qua do gan nhat
 long _outputValue; //Gia tri 24-bit da duoc ghep tu _outputBuffer[3]
+bool _drdyTimeout = false; //co bao da timeout khi cho DRDY
+static constexpr uint32_t DRDY_TIMEOUT_MS = 5000; //thoi gian cho DRDY toi da
 bool _isAcquisitionRunning; //true = dang trong qua trinh doc lien tuc, false = dang nghi
 uint8_t _cycle; //Dem xem dang o kenh thu may khi doc xoay vong qua nhieu kenh
 };
