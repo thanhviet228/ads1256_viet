@@ -846,7 +846,7 @@ void ADS1256::updateMUX(uint8_t muxValue)
     _spi->transfer(0x50 | MUX_REG); //Write to the MUX register (0x50 is the WREG command)
     _spi->transfer(0x00);
     _spi->transfer(muxValue);       //Write the new MUX value
-    delayMicroseconds(4);           //SUA LOI: t11 >= 24*tCLKIN = 3.125 us giua 2 lenh (truoc day SYNC duoc gui ngay sau WREG)
+    //Datasheet (t11): sau WREG chi can cho 4*tCLKIN = 0.52 us, nho overhead cua SPI da du, nen khong can delay them.
 }
 
 //Ha chan Chip Select (CS) xuong muc THAP - bao hieu bat dau 1 phien giao tiep voi chip
@@ -865,4 +865,83 @@ inline void ADS1256::CS_HIGH()
 	{
         digitalWrite(_CS_pin, HIGH);
 	}
+}
+
+
+//Doc 1 mau bang lenh RDATA (CS phai dang LOW, trong 1 giao dich SPI da mo)
+long ADS1256::readDataRDATA()
+{
+	_spi->transfer(0b00000001); //RDATA
+	delayMicroseconds(7);       //t6 >= 6.51 us
+	_outputBuffer[0] = _spi->transfer(0);
+	_outputBuffer[1] = _spi->transfer(0);
+	_outputBuffer[2] = _spi->transfer(0);
+	_outputValue = ((long)_outputBuffer[0]<<16) | ((long)_outputBuffer[1]<<8) | (_outputBuffer[2]);
+	return convertSigned24BitToLong(_outputValue);
+}
+
+//Quet lan luot nChannels kenh (danh sach ma MUX trong muxList), lap lai 'scans' vong, luu vao out[scan*nChannels + kenh].
+//useSync = true : cach cua datasheet (WREG MUX -> SYNC -> WAKEUP -> RDATA), du lieu da on dinh hoan toan (t18).
+//useSync = false: THU NGHIEM - khong dung SYNC/WAKEUP, doc bo 'discard' mau (Table 15 datasheet) sau khi doi MUX.
+//Tra ve false neu DRDY bi timeout.
+bool ADS1256::scanLoop(const uint8_t* muxList, uint8_t nChannels, uint32_t scans, int32_t* out, bool useSync, uint8_t discard)
+{
+	if(!waitForLowDRDY()) return false;
+	updateMUX(muxList[0]);
+	if(useSync)
+	{
+		_spi->transfer(0b11111100); //SYNC
+		delayMicroseconds(4);       //t11 sau SYNC >= 3.125 us
+		_spi->transfer(0b11111111); //WAKEUP
+	}
+	else
+	{
+		for(uint8_t i = 0; i <= discard; i++)
+		{
+			if(!waitForLowDRDY()) return false;
+			readDataRDATA(); //doc bo
+		}
+	}
+
+	uint32_t index = 0;
+	for(uint32_t s = 0; s < scans; s++)
+	{
+		for(uint8_t c = 0; c < nChannels; c++)
+		{
+			if(!waitForLowDRDY()) return false; //du lieu cua kenh c da san sang
+			uint8_t nextMux = muxList[(c + 1) % nChannels];
+			if(useSync)
+			{
+				updateMUX(nextMux);
+				_spi->transfer(0b11111100); //SYNC
+				delayMicroseconds(4);
+				_spi->transfer(0b11111111); //WAKEUP
+				out[index++] = readDataRDATA();
+			}
+			else
+			{
+				out[index++] = readDataRDATA();
+				updateMUX(nextMux);
+				for(uint8_t d = 0; d < discard; d++)
+				{
+					if(!waitForLowDRDY()) return false;
+					readDataRDATA(); //doc bo de DRDY dem du chu ky
+				}
+			}
+		}
+	}
+	return true;
+}
+
+bool ADS1256::scanToBuffer(const uint8_t* muxList, uint8_t nChannels, uint32_t scans, int32_t* out, bool useSync, uint8_t discard)
+{
+	if(nChannels == 0 || scans == 0) return true;
+	if(_isAcquisitionRunning) stopConversion();
+	_drdyTimeout = false;
+	_spi->beginTransaction(SPISettings(1920000, MSBFIRST, SPI_MODE1));
+	CS_LOW();
+	bool ok = scanLoop(muxList, nChannels, scans, out, useSync, discard);
+	CS_HIGH();
+	_spi->endTransaction();
+	return ok && !_drdyTimeout;
 }

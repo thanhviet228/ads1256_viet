@@ -180,6 +180,9 @@ static constexpr int8_t PIN_UNUSED = -1; //Dung gia tri nay khi 1 chan (RESET/SY
 	//Dung qua trinh doc lien tuc (SDATAC) de dua chip ve trang thai nghi
 	void stopConversion();
 
+	//Quet nhieu kenh vao bo nho dem (xem ADS1256.cpp). out phai du cho nChannels*scans phan tu.
+	bool scanToBuffer(const uint8_t* muxList, uint8_t nChannels, uint32_t scans, int32_t* out, bool useSync, uint8_t discard);
+
 	//Tra ve true neu tung xay ra timeout khi cho chan DRDY (xoa co sau khi doc)
 	bool getDRDYTimeout();
 
@@ -192,7 +195,9 @@ SPIClass* _spi; //Con tro toi doi tuong SPI dang su dung (SPI, SPI1, hspi...)
 
 bool waitForLowDRDY(); // Cho den khi chan DRDY xuong muc thap (bao hieu du lieu san sang)
 void waitForHighDRDY(); // Cho den khi chan DRDY len muc cao
-void updateMUX(uint8_t muxValue); //Cap nhat thanh ghi MUX (kenh dau vao) trong luc dang doc lien tuc
+void updateMUX(uint8_t muxValue);
+long readDataRDATA(); //Doc 1 mau 24-bit bang RDATA
+bool scanLoop(const uint8_t* muxList, uint8_t nChannels, uint32_t scans, int32_t* out, bool useSync, uint8_t discard); //Cap nhat thanh ghi MUX (kenh dau vao) trong luc dang doc lien tuc
 inline void CS_LOW(); //Ha chan Chip Select xuong thap (bat dau giao tiep voi chip)
 inline void CS_HIGH(); //Nang chan Chip Select len cao (ket thuc giao tiep voi chip)
 
