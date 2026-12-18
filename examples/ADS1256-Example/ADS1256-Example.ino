@@ -365,18 +365,28 @@ const float drateNominal[16] = { 30000, 15000, 7500, 3750, 2000, 1000, 500, 100,
 int32_t burstBuf[BURST_SAMPLES];
 
 //Các chế độ đo và dải chỉ số tốc độ (index trong drateValues[]) cho phép ở mỗi chế độ
-enum MeasMode { MODE_SINGLE = 0, MODE_STREAM, MODE_SCAN, MODE_BURST };
+//Chú ý: Arduino tự sinh prototype hàm lên đầu file, nên các hàm bên dưới nhận tham số chế độ kiểu int (không dùng kiểu enum tự định nghĩa).
+enum MeasMode { MODE_SINGLE = 0, MODE_STREAM, MODE_SCAN, MODE_BURST, MODE_NOSYNC };
 struct ModeRule {
   const char* name;
   int minIdx;
   int maxIdx;
 };
-const ModeRule modeRules[4] = {
+const ModeRule modeRules[5] = {
   { "Đo 1 lần (a)", 0, 15 },                          //mọi tốc độ
   { "Đo liên tục 1 kênh, in từng mẫu (G)", 5, 15 },   //<= 1000 SPS: in float qua USB từng mẫu không theo kịp tốc độ cao
   { "Quét nhiều kênh, in từng vòng (C, D)", 5, 15 },  //<= 1000 SPS: như trên, và mỗi lần đổi kênh phải chờ bộ lọc ổn định
-  { "Đo nhanh vào RAM (B, K)", 0, 5 }                 //>= 1000 SPS: để thời gian đo không quá 30 s và đạt tốc độ cao
+  { "Đo nhanh vào RAM (B, K, Q, E)", 0, 5 },          //>= 1000 SPS: để thời gian đo không quá ~40 s và đạt tốc độ cao
+  { "Quét không SYNC, thử nghiệm (X, Y)", 0, 0 }      //chỉ 30000 SPS: các tốc độ thấp hơn không nhanh hơn cách có SYNC (xem Table 14/15)
 };
+
+//Danh sách mã MUX để quét bằng lệnh Q/E/X/Y
+const uint8_t muxSingleList[8] = { SING_0, SING_1, SING_2, SING_3, SING_4, SING_5, SING_6, SING_7 };
+const uint8_t muxDiffList[4] = { DIFF_0_1, DIFF_2_3, DIFF_4_5, DIFF_6_7 };
+//Tốc độ quét MUX cộng dồn theo datasheet (Table 14, fCLKIN = 7,68 MHz)
+const float cyclingDatasheet[16] = { 4374, 3817, 3043, 2165, 1438, 837, 456, 98, 59, 50, 30, 25, 15, 10, 5, 2.5 };
+//Số chu kỳ DRDY cần bỏ sau khi đổi MUX nếu không dùng SYNC (Table 15)
+const uint8_t drateDiscard[16] = { 5, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
 
 //Thanh ghi mong đợi (theo phần mềm) và mặt nạ bit được so sánh
 //STATUS: chỉ so bit 3-1 (bit 7-4 là ID, bit 0 là DRDY, bit 2 ACAL vẫn so)
@@ -393,7 +403,7 @@ int drateIndexFromValue(byte v) {
 }
 
 //In danh sách các tốc độ được phép của 1 chế độ
-void printAllowedRates(MeasMode m) {
+void printAllowedRates(int m) {
   for (int i = modeRules[m].minIdx; i <= modeRules[m].maxIdx; i++) {
     Serial.print(F("    F"));
     Serial.print(i);
@@ -403,7 +413,7 @@ void printAllowedRates(MeasMode m) {
 }
 
 //Kiểm tra tốc độ hiện tại có hợp lệ cho chế độ đo m hay không. Nếu không: báo lỗi, KHÔNG đo.
-bool checkDrateForMode(MeasMode m) {
+bool checkDrateForMode(int m) {
   int idx = drateIndexFromValue(currentDrate);
   if (idx >= modeRules[m].minIdx && idx <= modeRules[m].maxIdx) return true;
   Serial.print(F("Lỗi: chế độ \""));
@@ -465,7 +475,7 @@ void printRateUsage(int idx) {
   Serial.print(drateNames[idx]);
   Serial.print(F(" dùng được cho: "));
   bool any = false;
-  for (int m = 0; m < 4; m++) {
+  for (int m = 0; m < 5; m++) {
     if (idx >= modeRules[m].minIdx && idx <= modeRules[m].maxIdx) {
       Serial.print(any ? F("; ") : F(""));
       Serial.print(modeRules[m].name);
@@ -495,6 +505,10 @@ void printHelp() {
   Serial.println(F(" C         : quét 8 kênh đơn AIN0..7, in mỗi vòng 1 dòng; 's' dừng [F5..F15]"));
   Serial.println(F(" D         : quét 4 kênh vi sai, in mỗi vòng 1 dòng; 's' dừng   [F5..F15]"));
   Serial.println(F(" B         : thử tốc độ: đọc 30000 mẫu, không in, báo SPS thực [F0..F5, tức >= 1000 SPS]"));
+  Serial.println(F(" Q         : quét 8 kênh đơn vào RAM (có SYNC, chuẩn datasheet), in thống kê + dữ liệu [F0..F5]"));
+  Serial.println(F(" E         : quét 4 kênh vi sai vào RAM (có SYNC)                       [F0..F5]"));
+  Serial.println(F(" X / Y     : như Q / E nhưng KHÔNG SYNC/WAKEUP (thử nghiệm, chỉ F0 = 30000 SPS)."));
+  Serial.println(F("             Kiểm tra rò kênh: so trung bình từng kênh giữa Q và X khi các kênh có điện áp khác nhau."));
   Serial.print(F(" K         : đo nhanh "));
   Serial.print(BURST_SAMPLES);
   Serial.println(F(" mẫu vào RAM rồi in ra (cách đo 30 kSPS) [F0..F5]"));
@@ -506,9 +520,72 @@ void printHelp() {
     Serial.print(F(" = "));
     Serial.println(drateNames[i]);
   }
-  Serial.println(F("Lưu ý: 30 kSPS chỉ đạt khi đo 1 kênh (lệnh B hoặc K). Điện áp đầu vào mỗi chân phải nằm trong 0..3 V khi BUFEN bật."));
+  Serial.println(F("Lưu ý: 30 kSPS chỉ đạt khi đo 1 kênh (lệnh B hoặc K); quét nhiều kênh tối đa ~4374 mẫu/s cộng dồn (lệnh Q/E). Điện áp đầu vào mỗi chân phải nằm trong 0..3 V khi BUFEN bật."));
   Serial.println(F("====================================================================="));
   Serial.println();
+}
+
+//Quét nhiều kênh vào RAM bằng thư viện (tốc độ cao nhất), rồi in thống kê và dữ liệu.
+//useSync = true: cách chuẩn của datasheet. false: thử nghiệm không SYNC/WAKEUP.
+void runBufferedScan(const uint8_t* list, uint8_t n, bool useSync, int mode) {
+  if (!checkDrateForMode(mode)) return;
+  int idx = drateIndexFromValue(currentDrate);
+  uint32_t scans = BURST_SAMPLES / n;
+
+  unsigned long t0 = micros();
+  bool ok = A.scanToBuffer(list, n, scans, burstBuf, useSync, drateDiscard[idx]);
+  unsigned long dt = micros() - t0;
+  expectedReg[1] = list[0];  //MUX kết thúc ở kênh đầu tiên của danh sách
+  if (!ok) {
+    Serial.println(F("Lỗi: DRDY không xuống thấp - bỏ kết quả."));
+    return;
+  }
+
+  double total = (double)scans * n * 1000000.0 / dt;
+  Serial.print(useSync ? F("Quét CÓ SYNC/WAKEUP: ") : F("Quét KHÔNG SYNC (thử nghiệm): "));
+  Serial.print(n);
+  Serial.print(F(" kênh x "));
+  Serial.print((unsigned long)scans);
+  Serial.print(F(" vòng, thời gian "));
+  Serial.print(dt);
+  Serial.println(F(" us"));
+  Serial.print(F("  Tổng: "));
+  Serial.print(total, 1);
+  Serial.print(F(" mẫu/s; mỗi kênh: "));
+  Serial.print(total / n, 1);
+  Serial.print(F(" mẫu/s; datasheet (Table 14): "));
+  Serial.print(cyclingDatasheet[idx], 1);
+  Serial.print(F(" -> "));
+  Serial.print(100.0 * total / cyclingDatasheet[idx], 1);
+  Serial.println(F("%"));
+
+  Serial.println(F("  Kênh | Trung bình [V] | Min [V] | Max [V]"));
+  for (uint8_t c = 0; c < n; c++) {
+    double sum = 0;
+    int32_t vmin = burstBuf[c], vmax = burstBuf[c];
+    for (uint32_t s = 0; s < scans; s++) {
+      int32_t v = burstBuf[s * n + c];
+      sum += v;
+      if (v < vmin) vmin = v;
+      if (v > vmax) vmax = v;
+    }
+    Serial.print(F("  "));
+    Serial.print(c);
+    Serial.print(F("    | "));
+    Serial.print(A.convertToVoltage((int32_t)(sum / scans)), 6);
+    Serial.print(F(" | "));
+    Serial.print(A.convertToVoltage(vmin), 6);
+    Serial.print(F(" | "));
+    Serial.println(A.convertToVoltage(vmax), 6);
+  }
+  Serial.println(F("--- Dữ liệu (V): mỗi dòng 1 vòng quét, các kênh cách nhau bằng tab ---"));
+  for (uint32_t s = 0; s < scans; s++) {
+    for (uint8_t c = 0; c < n; c++) {
+      Serial.print(A.convertToVoltage(burstBuf[s * n + c]), 7);
+      Serial.print(c < n - 1 ? '\t' : '\n');
+    }
+  }
+  Serial.println(F("--- Hết dữ liệu ---"));
 }
 
 void setup() {
@@ -711,6 +788,19 @@ void loop() {
           }
           Serial.println(F("--- Hết dữ liệu ---"));
         }
+        break;
+      //--------------------------------------------------------------------------------------------------------
+      case 'Q':
+        runBufferedScan(muxSingleList, 8, true, MODE_BURST);
+        break;
+      case 'E':
+        runBufferedScan(muxDiffList, 4, true, MODE_BURST);
+        break;
+      case 'X':
+        runBufferedScan(muxSingleList, 8, false, MODE_NOSYNC);
+        break;
+      case 'Y':
+        runBufferedScan(muxDiffList, 4, false, MODE_NOSYNC);
         break;
       //--------------------------------------------------------------------------------------------------------
       case 'T':  //Kiểm tra kết nối serial
