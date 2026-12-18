@@ -365,6 +365,7 @@ const float drateNominal[16] = { 30000, 15000, 7500, 3750, 2000, 1000, 500, 100,
 int32_t burstBuf[BURST_SAMPLES];
 
 //Các chế độ đo và dải chỉ số tốc độ (index trong drateValues[]) cho phép ở mỗi chế độ
+//Chú ý: Arduino tự sinh prototype hàm lên đầu file, nên các hàm bên dưới nhận tham số chế độ kiểu int (không dùng kiểu enum tự định nghĩa).
 enum MeasMode { MODE_SINGLE = 0, MODE_STREAM, MODE_SCAN, MODE_BURST, MODE_NOSYNC };
 struct ModeRule {
   const char* name;
@@ -402,7 +403,7 @@ int drateIndexFromValue(byte v) {
 }
 
 //In danh sách các tốc độ được phép của 1 chế độ
-void printAllowedRates(MeasMode m) {
+void printAllowedRates(int m) {
   for (int i = modeRules[m].minIdx; i <= modeRules[m].maxIdx; i++) {
     Serial.print(F("    F"));
     Serial.print(i);
@@ -412,7 +413,7 @@ void printAllowedRates(MeasMode m) {
 }
 
 //Kiểm tra tốc độ hiện tại có hợp lệ cho chế độ đo m hay không. Nếu không: báo lỗi, KHÔNG đo.
-bool checkDrateForMode(MeasMode m) {
+bool checkDrateForMode(int m) {
   int idx = drateIndexFromValue(currentDrate);
   if (idx >= modeRules[m].minIdx && idx <= modeRules[m].maxIdx) return true;
   Serial.print(F("Lỗi: chế độ \""));
@@ -526,7 +527,7 @@ void printHelp() {
 
 //Quét nhiều kênh vào RAM bằng thư viện (tốc độ cao nhất), rồi in thống kê và dữ liệu.
 //useSync = true: cách chuẩn của datasheet. false: thử nghiệm không SYNC/WAKEUP.
-void runBufferedScan(const uint8_t* list, uint8_t n, bool useSync, MeasMode mode) {
+void runBufferedScan(const uint8_t* list, uint8_t n, bool useSync, int mode) {
   if (!checkDrateForMode(mode)) return;
   int idx = drateIndexFromValue(currentDrate);
   uint32_t scans = BURST_SAMPLES / n;
