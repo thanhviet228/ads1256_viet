@@ -20,6 +20,19 @@
 // ===============================================================================================
 //test
 #include <ADS1256.h>
+#if defined(ARDUINO_ARCH_RP2040)
+#include <EEPROM.h>  //EEPROM giả lập trong flash của RP2040: lưu chế độ đo + cấu hình để chạy lại sau khi mất điện
+#define HAS_SAVED_CFG
+#endif
+
+//Cấu trúc lưu trong flash. PHẢI đặt ở đầu file: Arduino tự sinh khai báo hàm trước hàm đầu tiên, các hàm bên dưới dùng kiểu này.
+struct SavedCfg {
+  uint32_t magic;
+  uint8_t mode;     //'G', 'S', 'D' hoặc 0
+  uint8_t autorun;  //1 = tự chạy lại sau khi khởi động
+  uint8_t reg[4];   //STATUS, MUX, ADCON, DRATE
+  uint8_t check;    //tổng kiểm tra XOR
+};
 
 //#define ADS1256_SPI_ALREADY_STARTED  
 //Ngăn chặn việc gọi _spi->begin() bên trong để cho phép khởi tạo SPI tùy chỉnh.
@@ -631,6 +644,59 @@ bool watchdogCheck() {
   return true;
 }
 
+//================ LƯU CẤU HÌNH VÀ TỰ CHẠY LẠI SAU KHI MẤT ĐIỆN ================
+//Lưu vào flash (EEPROM giả lập của RP2040): chế độ đo đang chạy (G/S/D, 0 = không chạy), STATUS, MUX, ADCON, DRATE và cờ tự chạy lại.
+//CHỈ ghi flash khi người dùng đổi chế độ hoặc cấu hình VÀ nội dung thực sự khác bản đã lưu (flash chịu được ~100.000 lần ghi).
+//Khi khởi động: nạp lại cấu hình, nếu có chế độ đang chạy và AUTORUN bật thì tự đo lại. Lệnh STOP xóa chế độ đã lưu.
+const uint32_t CFG_MAGIC = 0xADC12561;
+char runMode = 0;       //chế độ đo đang chạy: 0, 'G', 'S', 'D'
+bool autorunOn = true;  //tự chạy lại chế độ cuối cùng sau khi khởi động/mất điện
+
+uint8_t cfgChecksum(const SavedCfg& c) {
+  const uint8_t* b = (const uint8_t*)&c;
+  uint8_t x = 0x5A;
+  for (size_t i = 0; i < sizeof(SavedCfg) - 1; i++) x ^= b[i];
+  return x;
+}
+
+bool loadSavedCfg(SavedCfg& c) {
+#ifdef HAS_SAVED_CFG
+  EEPROM.get(0, c);
+  return c.magic == CFG_MAGIC && c.check == cfgChecksum(c);
+#else
+  return false;
+#endif
+}
+
+void saveConfig() {
+#ifdef HAS_SAVED_CFG
+  SavedCfg n;
+  memset(&n, 0, sizeof(n));
+  n.magic = CFG_MAGIC;
+  n.mode = runMode;
+  n.autorun = autorunOn ? 1 : 0;
+  for (int i = 0; i < 4; i++) n.reg[i] = expectedReg[i];
+  n.check = cfgChecksum(n);
+  SavedCfg old;
+  if (loadSavedCfg(old) && memcmp(&old, &n, sizeof(n)) == 0) return;  //không đổi -> không ghi flash
+  EEPROM.put(0, n);
+  EEPROM.commit();
+#endif
+}
+
+//Khôi phục toàn bộ ADS1256 khi chip mất nguồn/treo (DRDY không xuống thấp): reset cứng bằng chân RESET rồi nạp lại cấu hình mong đợi.
+void recoverADC() {
+  Serial.print(F("!!! Khôi phục ADS1256 (millis="));
+  Serial.print(millis());
+  Serial.println(F("): reset cứng + cấu hình lại"));
+  A.stopConversion();
+  A.InitializeADC();
+  A.writeRegister(0, expectedReg[0]);
+  restoreConfig();
+  A.getDRDYTimeout();  //xóa cờ timeout cũ
+  lastWatchdogMs = millis();
+}
+
 void printHelp() {
   Serial.println();
   Serial.println(F("================ DANH SÁCH LỆNH (gõ lệnh rồi Enter) ================"));
@@ -643,6 +709,7 @@ void printHelp() {
   Serial.println(F(" DRATE<k>  : tốc độ lấy mẫu, k = 2.5; 5; 10; 15; 25; 30; 50; 60; 100; 500; 1000; 2000; 3750; 7K5; 15K; 30K"));
   Serial.println(F(" WRITE<n> <v> : ghi giá trị v (0..255, thập phân) vào thanh ghi n = 0..10, vd: WRITE1 35"));
   Serial.println(F("             (n: 0=STATUS 1=MUX 2=ADCON 3=DRATE 4=IO 5-7=OFC 8-10=FSC)"));
+  Serial.println(F(" AUTORUN ON/OFF: bật/tắt tự chạy lại chế độ đo cuối cùng (G/S/D) sau khi mất điện/reset (lưu trong flash)"));
   Serial.println(F(" SELFCAL   : tự hiệu chuẩn (lệnh DRATE<k> cũng tự chạy SELFCAL sau khi đổi tốc độ)"));
   Serial.println(F("--- ĐO (không kiểm tra thanh ghi; chỉ kiểm tra tốc độ hiện tại có phù hợp chế độ đo) ---"));
   Serial.println(F(" G         : đo liên tục 1 kênh, in từng mẫu; gõ STOP để dừng"));
@@ -726,11 +793,20 @@ void runBufferedScan(const uint8_t* list, uint8_t n, bool useSync, int mode) {
   Serial.println(F("--- Hết dữ liệu ---"));
 }
 
+void runStream(char m);  //khai báo trước, định nghĩa bên dưới
+
 void setup() {
+#ifdef HAS_SAVED_CFG
+  EEPROM.begin(64);  //vùng EEPROM giả lập trong flash
+#endif
   Serial.begin(115200);  //Giá trị này không quan trọng nếu bạn dùng vi điều khiển có USB gốc (native USB)
 
-  while (!Serial) {
-    ;  //Chờ cho đến khi cổng serial sẵn sàng
+  //Chờ tối đa 2 giây cho cổng serial. KHÔNG chờ vô hạn: khi cấp nguồn mà không có máy tính, Pico vẫn phải chạy đo tiếp.
+  {
+    unsigned long t0 = millis();
+    while (!Serial && millis() - t0 < 2000) {
+      ;
+    }
   }
 
   Serial.println("ADS1256 - Custom Library Demo File by Curious Scientist - 2025-05-28");
@@ -750,15 +826,23 @@ void setup() {
   A.writeRegister(0, TARGET_STATUS);  //STATUS = 0x34: giữ ACAL, TẮT BUFEN (đo đơn cực sát 0 V)
 
   //Cấu hình mặc định cho dự án: PGA x1, kênh vi sai AIN6-AIN7, 30000 SPS
-  A.setPGA(PGA_1);
-  A.setMUX(DIFF_6_7);
-  A.setDRATE(DRATE_30000SPS);
   expectedReg[0] = TARGET_STATUS;
   expectedReg[1] = DIFF_6_7;
   expectedReg[2] = PGA_1;
   expectedReg[3] = DRATE_30000SPS;
   expectedReg[4] = 0xE0;  //mặc định: D3-D1 input, D0 output
-  selfCalAndRecord();     //hiệu chuẩn lại ở đúng tốc độ vừa đặt
+  for (int i = 5; i <= 10; i++) expectedReg[i] = 0;
+
+  //Nếu flash có cấu hình đã lưu (từ lần chạy trước, kể cả trước khi mất điện) thì dùng lại
+  char resumeMode = 0;
+  SavedCfg sc;
+  if (loadSavedCfg(sc) && drateIndexFromValue(sc.reg[3]) >= 0) {
+    for (int i = 0; i < 4; i++) expectedReg[i] = sc.reg[i];
+    autorunOn = sc.autorun != 0;
+    if (autorunOn && (sc.mode == 'G' || sc.mode == 'S' || sc.mode == 'D')) resumeMode = sc.mode;
+    Serial.println(F("Đã nạp cấu hình lưu trong flash."));
+  }
+  restoreConfig();  //ghi STATUS, MUX, ADCON, DRATE, IO vào chip + SELFCAL ở đúng tốc độ
   if (A.getDRDYTimeout()) {
     Serial.println(F("LỖI: chân DRDY không xuống thấp sau 5 giây. Kiểm tra dây DRDY (GP18), nguồn và thạch anh của ADS1256!"));
   }
@@ -767,6 +851,54 @@ void setup() {
   lastWatchdogMs = millis();
 
   printHelp();
+  saveConfig();  //chỉ ghi flash nếu khác bản đã lưu (lần đầu chạy sẽ ghi cấu hình mặc định)
+
+  if (resumeMode) {
+    Serial.print(F("Tự chạy lại chế độ đo cuối cùng: "));
+    Serial.println(resumeMode);
+    runStream(resumeMode);
+  }
+}
+
+//Đo liên tục chế độ G / S / D cho tới khi nhận lệnh STOP. Dùng cho cả lệnh gõ tay và tự chạy lại sau khi khởi động.
+//- Chế độ đang chạy được lưu vào flash (chỉ khi thay đổi) để tự chạy lại sau khi mất điện.
+//- Mất kết nối USB/serial KHÔNG làm dừng đo (chỉ STOP mới dừng). Chip bị reset thì watchdog cấu hình lại và đo tiếp.
+//- DRDY không xuống thấp (chip mất nguồn/treo) -> reset cứng + cấu hình lại rồi đo tiếp, không thoát vòng đo.
+void runStream(char m) {
+  if (!checkDrateForMode(m == 'G' ? MODE_STREAM : MODE_SCAN)) return;
+  runMode = m;
+  saveConfig();
+  lastWatchdogMs = millis();
+  while (!stopRequested()) {  //dừng khi nhận dòng "STOP"
+    watchdogCheck();
+    if (m == 'G') {
+      Serial.println(A.convertToVoltage(A.readSingleContinuous()), 8);
+    } else {
+      const int n = (m == 'S') ? 8 : 4;
+      float channels[8];
+      for (int j = 0; j < n; j++) {
+        channels[j] = A.convertToVoltage(m == 'S' ? A.cycleSingle() : A.cycleDifferential());
+      }
+      if (!A.getDRDYTimeout()) {
+        for (int i = 0; i < n; i++) {
+          Serial.print(channels[i], 8);
+          if (i < n - 1) Serial.print("\t");
+        }
+        Serial.println();
+      } else {
+        Serial.println(F("!!! DRDY không xuống thấp."));
+        recoverADC();
+      }
+      continue;
+    }
+    if (A.getDRDYTimeout()) {
+      Serial.println(F("!!! DRDY không xuống thấp."));
+      recoverADC();
+    }
+  }
+  A.stopConversion();
+  runMode = 0;
+  saveConfig();  //người dùng chủ động dừng -> không tự chạy lại
 }
 
 //Xử lý 1 dòng lệnh đã nhận (line đã bỏ khoảng trắng 2 đầu). Lệnh không phân biệt chữ hoa/thường.
@@ -779,6 +911,8 @@ void handleCommand(const String& line) {
     printHelp();
   } else if (u == "STOP") {
     A.stopConversion();  //SDATAC - dừng đọc dữ liệu liên tục (khi không đo thì không có tác dụng gì thêm)
+    runMode = 0;
+    saveConfig();  //STOP = người dùng chủ động dừng -> lần khởi động sau không tự đo
     Serial.println(F("Đã gửi SDATAC (STOP)."));
   } else if (u == "READ") {
     printAllRegistersStatus();
@@ -816,55 +950,23 @@ void handleCommand(const String& line) {
       Serial.println(after != before[g] ? F("ĐÃ CẬP NHẬT") : F("KHÔNG ĐỔI"));
     }
     if (A.getDRDYTimeout()) Serial.println(F("Lỗi: DRDY không xuống thấp sau khi hiệu chuẩn."));
-  } else if (u == "G") {  //Đọc liên tục 1 đầu vào
-    if (!checkDrateForMode(MODE_STREAM)) return;
-    while (!stopRequested()) {  //dừng khi nhận dòng "STOP"
-      watchdogCheck();
-      Serial.println(A.convertToVoltage(A.readSingleContinuous()), 8);
-      if (A.getDRDYTimeout()) {
-        Serial.println(F("Lỗi: DRDY không xuống thấp - dừng đo."));
-        break;
-      }
+  } else if (u == "G" || u == "S" || u == "D") {  //G: 1 đầu vào liên tục; S: quét 8 đầu đơn; D: quét 4 cặp vi sai
+    runStream(u[0]);
+  } else if (u.startsWith("AUTORUN")) {  //AUTORUN ON / OFF: bật/tắt tự chạy lại chế độ cuối cùng sau khi mất điện/reset
+    String a = u.substring(7);
+    a.trim();
+    if (a == "ON") autorunOn = true;
+    else if (a == "OFF") autorunOn = false;
+    else if (a.length() > 0) {
+      Serial.println(F("Lỗi: cú pháp là AUTORUN ON hoặc AUTORUN OFF."));
+      return;
     }
-    A.stopConversion();
-  } else if (u == "S") {  //Quét lần lượt các đầu vào đơn (A0+GND, A1+GND ... A7+GND)
-    if (!checkDrateForMode(MODE_SCAN)) return;
-    while (!stopRequested()) {
-      watchdogCheck();
-      float channels[8];
-      for (int j = 0; j < 8; j++) {
-        channels[j] = A.convertToVoltage(A.cycleSingle());
-      }
-      for (int i = 0; i < 8; i++) {
-        Serial.print(channels[i], 8);
-        if (i < 7) Serial.print("\t");
-      }
-      Serial.println();
-      if (A.getDRDYTimeout()) {
-        Serial.println(F("Lỗi: DRDY không xuống thấp - dừng đo."));
-        break;
-      }
-    }
-    A.stopConversion();
-  } else if (u == "D") {  //Quét lần lượt các đầu vào vi sai (A0+A1, A2+A3, A4+A5, A6+A7)
-    if (!checkDrateForMode(MODE_SCAN)) return;
-    while (!stopRequested()) {
-      watchdogCheck();
-      float channels[4];
-      for (int j = 0; j < 4; j++) {
-        channels[j] = A.convertToVoltage(A.cycleDifferential());
-      }
-      for (int i = 0; i < 4; i++) {
-        Serial.print(channels[i], 8);
-        if (i < 3) Serial.print("\t");
-      }
-      Serial.println();
-      if (A.getDRDYTimeout()) {
-        Serial.println(F("Lỗi: DRDY không xuống thấp - dừng đo."));
-        break;
-      }
-    }
-    A.stopConversion();
+    saveConfig();
+    Serial.print(F("Tự chạy lại sau khi mất điện: "));
+    Serial.print(autorunOn ? F("BẬT") : F("TẮT"));
+    Serial.print(F(" (chế độ đã lưu: "));
+    Serial.print(runMode ? String(runMode) : String("không"));
+    Serial.println(F(")"));
   } else if (u == "B") {  //Kiểm tra tốc độ
     if (!checkDrateForMode(MODE_BURST)) return;
     const long numberOfSamples = 3000;
@@ -959,6 +1061,7 @@ void handleCommand(const String& line) {
     A.setMUX(muxValue);
     expectedReg[1] = muxValue;
     verifyRegisters(1u << 1);
+    saveConfig();
   } else if (u.startsWith("PGA")) {  //Set PGA - "PGA<k>", k = 1, 2, 4, 8, 16, 32, 64
     int gain;
     if (!parseUInt(u.substring(3), gain)) {
@@ -976,6 +1079,7 @@ void handleCommand(const String& line) {
     A.setPGA(pgaValues[sel]);
     expectedReg[2] = (expectedReg[2] & 0xF8) | pgaValues[sel];
     verifyRegisters(1u << 2);
+    saveConfig();
   } else if (u.startsWith("DRATE")) {  //Set sampling frequency - "DRATE<k>", vd: DRATE2.5, DRATE100, DRATE7K5, DRATE30K
     int sel = drateIndexFromText(u.substring(5));
     if (sel < 0) {
@@ -987,6 +1091,7 @@ void handleCommand(const String& line) {
     selfCalAndRecord();  //hệ số hiệu chuẩn chỉ đúng ở tốc độ lúc hiệu chuẩn -> luôn SELFCAL sau khi đổi DRATE
     Serial.println(F("Đã chạy SELFCAL sau khi đổi tốc độ."));
     verifyRegisters(1u << 3);
+    saveConfig();
   } else if (u.startsWith("WRITE")) {  //Write register - "WRITE<n> <v>" (n = 0..10, v = 0..255)
     int reg = -1, val = -1;
     if (sscanf(u.c_str() + 5, "%d %d", &reg, &val) != 2) {
@@ -1014,6 +1119,7 @@ void handleCommand(const String& line) {
     expectedReg[reg] = val;
     if (reg == 2) A.syncFromRegisters();  //cập nhật hệ số đổi ra Volt theo PGA mới
     verifyRegisters(1u << reg);
+    if (reg <= 3) saveConfig();
   } else {
     Serial.println(F("Lệnh không hợp lệ. Gõ ? để xem danh sách lệnh."));
   }
