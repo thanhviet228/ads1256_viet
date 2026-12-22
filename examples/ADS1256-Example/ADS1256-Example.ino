@@ -25,6 +25,15 @@
 #define HAS_SAVED_CFG
 #endif
 
+//Cấu trúc lưu trong flash. PHẢI đặt ở đầu file: Arduino tự sinh khai báo hàm trước hàm đầu tiên, các hàm bên dưới dùng kiểu này.
+struct SavedCfg {
+  uint32_t magic;
+  uint8_t mode;     //'G', 'S', 'D' hoặc 0
+  uint8_t autorun;  //1 = tự chạy lại sau khi khởi động
+  uint8_t reg[4];   //STATUS, MUX, ADCON, DRATE
+  uint8_t check;    //tổng kiểm tra XOR
+};
+
 //#define ADS1256_SPI_ALREADY_STARTED  
 //Ngăn chặn việc gọi _spi->begin() bên trong để cho phép khởi tạo SPI tùy chỉnh.
 
@@ -639,13 +648,6 @@ bool watchdogCheck() {
 //Lưu vào flash (EEPROM giả lập của RP2040): chế độ đo đang chạy (G/S/D, 0 = không chạy), STATUS, MUX, ADCON, DRATE và cờ tự chạy lại.
 //CHỈ ghi flash khi người dùng đổi chế độ hoặc cấu hình VÀ nội dung thực sự khác bản đã lưu (flash chịu được ~100.000 lần ghi).
 //Khi khởi động: nạp lại cấu hình, nếu có chế độ đang chạy và AUTORUN bật thì tự đo lại. Lệnh STOP xóa chế độ đã lưu.
-struct SavedCfg {
-  uint32_t magic;
-  uint8_t mode;     //'G', 'S', 'D' hoặc 0
-  uint8_t autorun;  //1 = tự chạy lại sau khi khởi động
-  uint8_t reg[4];   //STATUS, MUX, ADCON, DRATE
-  uint8_t check;    //tổng kiểm tra XOR
-};
 const uint32_t CFG_MAGIC = 0xADC12561;
 char runMode = 0;       //chế độ đo đang chạy: 0, 'G', 'S', 'D'
 bool autorunOn = true;  //tự chạy lại chế độ cuối cùng sau khi khởi động/mất điện
