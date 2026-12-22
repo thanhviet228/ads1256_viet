@@ -567,6 +567,70 @@ bool verifyRegisters(uint16_t rowMask) {
   return allOk;
 }
 
+//================ CHỐNG ADS1256 TỰ RESET (watchdog thanh ghi) ================
+//Nguyên nhân đã gặp: chip tự reset (nhiễu nguồn/SPI) -> thanh ghi về mặc định (STATUS 0x30, ADCON 0x20, DRATE 0xF0 = 30 kSPS)
+//và ACAL bị TẮT. Nếu sau đó chỉ ghi lại DRATE mà không hiệu chuẩn, hệ số FSC/OFC vẫn của 30 kSPS
+//-> đọc sai khuếch đại (vd: 1,17 V thay vì 0,81 V). Vì vậy: (1) mọi lần đổi DRATE đều chạy SELFCAL,
+//(2) cứ mỗi WATCHDOG_MS lại đọc STATUS, ADCON, DRATE; lệch giá trị mong đợi thì cấu hình lại + SELFCAL + cảnh báo.
+const byte TARGET_STATUS = 0x34;                 //ACAL bật (bit 2), BUFEN TẮT (bit 1) để đo sát 0 V khi đo đơn cực
+const unsigned long WATCHDOG_MS = 3000;          //chu kỳ kiểm tra thanh ghi (ms)
+unsigned long lastWatchdogMs = 0;
+unsigned long adsResetCount = 0;                 //số lần phát hiện ADS1256 bị reset
+
+//Tự hiệu chuẩn (SELFCAL) rồi ghi nhận hệ số OFC/FSC mới làm giá trị mong đợi.
+//readRegister(DRATE) đầu tiên chỉ để chờ DRDY xuống thấp = hiệu chuẩn tự động do ghi DRATE (ACAL) đã xong.
+void selfCalAndRecord() {
+  A.readRegister(3);
+  A.sendDirectCommand(SELFCAL);
+  delay(20);  //chờ DRDY lên cao (bắt đầu hiệu chuẩn); readRegister bên dưới chờ DRDY xuống thấp = xong
+  for (int i = 5; i <= 10; i++) expectedReg[i] = (byte)A.readRegister(i);
+}
+
+//Ghi lại toàn bộ cấu hình mong đợi vào chip rồi hiệu chuẩn lại (dùng khi phát hiện chip bị reset)
+void restoreConfig() {
+  A.stopConversion();
+  for (int i = 0; i <= 4; i++) A.writeRegister(i, expectedReg[i]);  //STATUS, MUX, ADCON, DRATE, IO
+  A.syncFromRegisters();  //cập nhật hệ số đổi ra Volt theo PGA
+  currentDrate = expectedReg[3];
+  selfCalAndRecord();
+}
+
+//Gọi thường xuyên (trong loop và trong các vòng đo liên tục). Chỉ làm việc khi đã quá WATCHDOG_MS.
+//Trả về true nếu vừa phát hiện reset và đã cấu hình lại. Đang đo liên tục sẽ bị dừng ngắn (SDATAC) để đọc thanh ghi,
+//lần đọc kế tiếp thư viện tự bật lại chế độ liên tục. Dòng cảnh báo bắt đầu bằng "!!!" để dễ lọc khỏi dữ liệu.
+bool watchdogCheck() {
+  if (millis() - lastWatchdogMs < WATCHDOG_MS) return false;
+  A.stopConversion();
+  byte st = (byte)A.readRegister(0);
+  byte ad = (byte)A.readRegister(2);
+  byte dr = (byte)A.readRegister(3);
+  lastWatchdogMs = millis();
+  if (A.getDRDYTimeout()) {
+    Serial.print(F("!!! Cảnh báo (millis="));
+    Serial.print(lastWatchdogMs);
+    Serial.println(F("): DRDY không xuống thấp khi kiểm tra thanh ghi."));
+    return false;
+  }
+  bool bad = (((st ^ expectedReg[0]) & regMask[0]) != 0) || (((ad ^ expectedReg[2]) & regMask[2]) != 0) || (dr != expectedReg[3]);
+  if (!bad) return false;
+  adsResetCount++;
+  Serial.print(F("!!! ADS reset (millis="));
+  Serial.print(lastWatchdogMs);
+  Serial.print(F(", lần thứ "));
+  Serial.print(adsResetCount);
+  Serial.print(F("): STATUS="));
+  printHex8(st);
+  Serial.print(F(" ADCON="));
+  printHex8(ad);
+  Serial.print(F(" DRATE="));
+  printHex8(dr);
+  Serial.println(F(" lệch giá trị mong đợi -> cấu hình lại + SELFCAL"));
+  restoreConfig();
+  lastWatchdogMs = millis();
+  Serial.println(F("!!! Đã cấu hình lại và hiệu chuẩn xong."));
+  return true;
+}
+
 void printHelp() {
   Serial.println();
   Serial.println(F("================ DANH SÁCH LỆNH (gõ lệnh rồi Enter) ================"));
@@ -579,7 +643,7 @@ void printHelp() {
   Serial.println(F(" DRATE<k>  : tốc độ lấy mẫu, k = 2.5; 5; 10; 15; 25; 30; 50; 60; 100; 500; 1000; 2000; 3750; 7K5; 15K; 30K"));
   Serial.println(F(" WRITE<n> <v> : ghi giá trị v (0..255, thập phân) vào thanh ghi n = 0..10, vd: WRITE1 35"));
   Serial.println(F("             (n: 0=STATUS 1=MUX 2=ADCON 3=DRATE 4=IO 5-7=OFC 8-10=FSC)"));
-  Serial.println(F(" SELFCAL   : tự hiệu chuẩn"));
+  Serial.println(F(" SELFCAL   : tự hiệu chuẩn (lệnh DRATE<k> cũng tự chạy SELFCAL sau khi đổi tốc độ)"));
   Serial.println(F("--- ĐO (không kiểm tra thanh ghi; chỉ kiểm tra tốc độ hiện tại có phù hợp chế độ đo) ---"));
   Serial.println(F(" G         : đo liên tục 1 kênh, in từng mẫu; gõ STOP để dừng"));
   Serial.println(F(" S         : quét 8 kênh đơn AIN0..7, in mỗi vòng 1 dòng; STOP dừng"));
@@ -683,23 +747,24 @@ void setup() {
 #endif
 
   A.InitializeADC();  //Reset, STATUS=0x36 (BUFEN+ACAL), MUX=AIN0-AIN1, ADCON=0, DRATE=100SPS, SELFCAL
+  A.writeRegister(0, TARGET_STATUS);  //STATUS = 0x34: giữ ACAL, TẮT BUFEN (đo đơn cực sát 0 V)
 
   //Cấu hình mặc định cho dự án: PGA x1, kênh vi sai AIN6-AIN7, 30000 SPS
   A.setPGA(PGA_1);
   A.setMUX(DIFF_6_7);
   A.setDRATE(DRATE_30000SPS);
-  if (A.getDRDYTimeout()) {
-    Serial.println(F("LỖI: chân DRDY không xuống thấp sau 5 giây. Kiểm tra dây DRDY (GP18), nguồn và thạch anh của ADS1256!"));
-  }
-
-  //Giá trị mong đợi sau khi khởi tạo
-  expectedReg[0] = 0x36;
+  expectedReg[0] = TARGET_STATUS;
   expectedReg[1] = DIFF_6_7;
   expectedReg[2] = PGA_1;
   expectedReg[3] = DRATE_30000SPS;
   expectedReg[4] = 0xE0;  //mặc định: D3-D1 input, D0 output
-  for (int i = 5; i <= 10; i++) expectedReg[i] = 0;
+  selfCalAndRecord();     //hiệu chuẩn lại ở đúng tốc độ vừa đặt
+  if (A.getDRDYTimeout()) {
+    Serial.println(F("LỖI: chân DRDY không xuống thấp sau 5 giây. Kiểm tra dây DRDY (GP18), nguồn và thạch anh của ADS1256!"));
+  }
+
   verifyRegisters(0x1F);  //STATUS, MUX, ADCON, DRATE, IO
+  lastWatchdogMs = millis();
 
   printHelp();
 }
@@ -754,6 +819,7 @@ void handleCommand(const String& line) {
   } else if (u == "G") {  //Đọc liên tục 1 đầu vào
     if (!checkDrateForMode(MODE_STREAM)) return;
     while (!stopRequested()) {  //dừng khi nhận dòng "STOP"
+      watchdogCheck();
       Serial.println(A.convertToVoltage(A.readSingleContinuous()), 8);
       if (A.getDRDYTimeout()) {
         Serial.println(F("Lỗi: DRDY không xuống thấp - dừng đo."));
@@ -764,6 +830,7 @@ void handleCommand(const String& line) {
   } else if (u == "S") {  //Quét lần lượt các đầu vào đơn (A0+GND, A1+GND ... A7+GND)
     if (!checkDrateForMode(MODE_SCAN)) return;
     while (!stopRequested()) {
+      watchdogCheck();
       float channels[8];
       for (int j = 0; j < 8; j++) {
         channels[j] = A.convertToVoltage(A.cycleSingle());
@@ -782,6 +849,7 @@ void handleCommand(const String& line) {
   } else if (u == "D") {  //Quét lần lượt các đầu vào vi sai (A0+A1, A2+A3, A4+A5, A6+A7)
     if (!checkDrateForMode(MODE_SCAN)) return;
     while (!stopRequested()) {
+      watchdogCheck();
       float channels[4];
       for (int j = 0; j < 4; j++) {
         channels[j] = A.convertToVoltage(A.cycleDifferential());
@@ -916,6 +984,8 @@ void handleCommand(const String& line) {
     }
     A.setDRATE(drateValues[sel]);
     expectedReg[3] = drateValues[sel];
+    selfCalAndRecord();  //hệ số hiệu chuẩn chỉ đúng ở tốc độ lúc hiệu chuẩn -> luôn SELFCAL sau khi đổi DRATE
+    Serial.println(F("Đã chạy SELFCAL sau khi đổi tốc độ."));
     verifyRegisters(1u << 3);
   } else if (u.startsWith("WRITE")) {  //Write register - "WRITE<n> <v>" (n = 0..10, v = 0..255)
     int reg = -1, val = -1;
@@ -950,6 +1020,7 @@ void handleCommand(const String& line) {
 }
 
 void loop() {
+  watchdogCheck();  //kiểm tra định kỳ cả khi đang rảnh
   String line;
   if (readLine(line)) {
     Serial.print(F("> "));  //vọng lại lệnh đã nhận để biết chắc đã gửi
